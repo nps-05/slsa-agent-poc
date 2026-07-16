@@ -81,18 +81,23 @@ jobs:
           echo "Resolved observer artifact: ${OBSERVER_ARTIFACT_NAME}"
 
           # Find the agent-run workflow run-id that produced the artifact.
-          # We query all completed runs of agent-run.yml and look for the one
-          # whose head_sha matches the PR head SHA.  The artifact was uploaded
-          # by that run, so we need its id for cross-run download-artifact.
-          echo "Searching for agent-run workflow run for commit ${COMMIT_SHA}..."
+          #
+          # IMPORTANT: agent-run.yml is triggered by issues[labeled], NOT by a
+          # commit push — so its head_sha is the default branch HEAD at trigger
+          # time, NOT the commit SHA the agent produced.  Searching workflow
+          # runs by head_sha will never match.
+          #
+          # Correct approach: query the artifacts API by artifact name.  The
+          # API returns the artifact record which includes workflow_run.id —
+          # the run-id of the job that uploaded it.
+          echo "Searching for artifact '${ARTIFACT_NAME}' via artifacts API..."
           AGENT_RUN_ID=$(gh api \
-            "repos/${{ github.repository }}/actions/workflows/agent-run.yml/runs?head_sha=${COMMIT_SHA}&per_page=5" \
-            --jq '.workflow_runs[] | select(.status == "completed") | .id' \
-            | head -n 1)
+            "repos/${{ github.repository }}/actions/artifacts?name=${ARTIFACT_NAME}&per_page=5" \
+            --jq '.artifacts[0].workflow_run.id')
 
-          if [ -z "${AGENT_RUN_ID}" ]; then
-            echo "::error::No completed agent-run workflow run found for commit ${COMMIT_SHA}."
-            echo "::error::The agent-run job must complete before the merge gate can verify attestation artifacts."
+          if [ -z "${AGENT_RUN_ID}" ] || [ "${AGENT_RUN_ID}" = "null" ]; then
+            echo "::error::Artifact '${ARTIFACT_NAME}' not found in any workflow run."
+            echo "::error::Ensure agent-run.yml completed successfully and the artifact has not expired."
             exit 1
           fi
 
