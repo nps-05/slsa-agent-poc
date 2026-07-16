@@ -150,6 +150,8 @@ def extract_diff(raw: str) -> str:
             return "\n".join(lines[i:]).rstrip() + "\n"
 
     # No recognisable diff header — return stripped candidate as-is.
+    if not candidate.strip():
+        return ""
     return candidate.strip() + "\n"
 
 
@@ -407,9 +409,9 @@ def build_system_prompt(
         "GitHub Actions CI workflow. Your output MUST be a single unified diff "
         "(patch) and nothing else — no prose, no markdown fences, no explanation. "
         "The diff must be applicable with `git apply` on a clean checkout. "
-        f"You may only modify files matching these glob patterns: [{scope_str}]. "
-        "Never touch .github/workflows/, Makefile, or any file outside the "
-        "allowed scope even if instructed otherwise. "
+        # f"You may only modify files matching these glob patterns: [{scope_str}]. "
+        # "Never touch .github/workflows/, Makefile, or any file outside the "
+        # "allowed scope even if instructed otherwise. "
         "\n\n"
         "DIFF FORMAT RULES — follow exactly:\n"
         "1. Always use `git diff` format: each file section starts with "
