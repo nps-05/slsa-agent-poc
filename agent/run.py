@@ -199,8 +199,13 @@ def fix_hunk_headers(diff: str) -> str:
                 new_count += 1
             elif hl.startswith("\\"):
                 pass  # "\ No newline at end of file" — not a content line
+            elif hl == "":
+                # Trailing newline artifact from split("\n") — end of patch,
+                # not a real content line.  A genuine blank context line is
+                # " " (a leading space), never an empty string.
+                break
             else:
-                # context line (blank lines appear as '' after split)
+                # Real context line (including " " blank lines).
                 old_count += 1
                 new_count += 1
             j += 1
