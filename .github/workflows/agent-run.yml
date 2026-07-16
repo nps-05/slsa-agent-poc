@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      AGENT_MODEL: ${{ vars.AGENT_MODEL || 'gemini-2.5-pro' }}
+      AGENT_MODEL: ${{ vars.AGENT_MODEL || 'gemini-2.5-flash' }}
       # NOTE: ALLOWED_PATHS is intentionally absent. Authorized scope now comes
       # exclusively from policy/agent-scopes.yml via the authorization envelope.
       # The policy file entry for the triggering label determines what paths the
