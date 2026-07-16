@@ -215,17 +215,14 @@ jobs:
         # Exit code 3 = scope violation (attestation still written for audit)
         continue-on-error: true
 
-      - name: Fail on scope violation
-        if: steps.attest.outputs.scope_violation == 'true'
-        run: |
-          echo "::error::Scope violation detected. Gate will block merge."
-          exit 1
-
       # ------------------------------------------------------------------
       # 9. Upload attestation artifacts (consumed by merge-gate.yml)
       #    Both agent attestation and observer attestation are uploaded.
+      #    NOTE: if: always() ensures these run even on scope violation so
+      #    the attestation is available for the merge gate's audit trail.
       # ------------------------------------------------------------------
       - name: Upload attestation artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: agent-attestation-${{ steps.commit.outputs.sha }}
@@ -234,12 +231,19 @@ jobs:
           if-no-files-found: error
 
       - name: Upload observer attestation artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: observer-attestation-${{ steps.commit.outputs.sha }}
           path: /tmp/observer-attestation.jsonl
           retention-days: 90
           if-no-files-found: warn   # observer may have failed non-fatally
+
+      - name: Fail on scope violation
+        if: steps.attest.outputs.scope_violation == 'true'
+        run: |
+          echo "::error::Scope violation detected. Gate will block merge."
+          exit 1
 
       # ------------------------------------------------------------------
       # 10. Push to PR branch
