@@ -368,6 +368,7 @@ def _sign_vsa(vsa: dict) -> tuple[int, str]:
         "--predicate", vsa_tmp_path,
         "--type", VSA_PREDICATE_TYPE,
         "--bundle", bundle_path,
+        "--new-bundle-format",
         "--yes",
         vsa_tmp_path,
     ]

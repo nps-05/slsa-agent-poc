@@ -363,6 +363,7 @@ def sign_with_cosign(predicate: dict, predicate_type: str) -> dict:
         "--predicate", pred_path,
         "--type", predicate_type,
         "--bundle", bundle_path,
+        "--new-bundle-format",
         "--yes",           # non-interactive: accept Fulcio ToS
         pred_path,         # blob to attest (we attest the predicate file itself)
     ]
