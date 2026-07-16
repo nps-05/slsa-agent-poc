@@ -218,6 +218,12 @@ def fix_hunk_headers(diff: str) -> str:
                 return f"{sign}{start}"
             return f"{sign}{start},{count}"
 
+        if old_count == 0 and new_count == 0:
+            # Drop empty hunk header (fixes 'corrupt patch' on 0-line files)
+            print("[run.py] Dropping empty @@ hunk")
+            i += 1
+            continue
+
         old_part = _fmt(old_start, old_count, "-")
         new_part = _fmt(new_start, new_count, "+")
         out_lines.append(f"@@ {old_part} {new_part} @@{suffix}")
@@ -268,6 +274,32 @@ def fix_new_file_mode(diff: str, existing_files: set[str]) -> str:
 
         out.append(line)
 
+    return "\n".join(out)
+
+
+def fix_empty_file_diffs(diff: str) -> str:
+    """
+    Remove spurious --- and +++ lines from file diffs that have no hunks.
+    If a file is completely empty, it should just have 'diff --git' and 
+    'new file mode', with no ---, +++, or @@ lines. Git apply rejects
+    patches that have ---/+++ but no hunks.
+    """
+    out: list[str] = []
+    lines = diff.split("\n")
+    for idx, line in enumerate(lines):
+        if line.startswith("--- ") or line.startswith("+++ "):
+            # Check if there is an @@ hunk before the next diff --git
+            has_hunk = False
+            for j in range(idx + 1, len(lines)):
+                if lines[j].startswith("@@ "):
+                    has_hunk = True
+                    break
+                if lines[j].startswith("diff --git "):
+                    break
+            if not has_hunk:
+                print(f"[run.py] Stripping orphan '{line}' for empty file")
+                continue
+        out.append(line)
     return "\n".join(out)
 
 
@@ -606,10 +638,10 @@ def main() -> None:
     # line counts (LLMs routinely miscalculate these, causing git apply to
     # report 'corrupt patch'), and fix any 'new file mode' headers for files
     # that already exist in the working directory, then write the result.
-    clean_diff = fix_new_file_mode(
+    clean_diff = fix_empty_file_diffs(fix_new_file_mode(
         fix_hunk_headers(extract_diff(diff_text)),
         set(workspace_files.keys()),
-    )
+    ))
     diff_path = Path("/tmp/agent.patch")
     diff_path.write_text(clean_diff, encoding="utf-8")
     print(f"[run.py] Patch written to {diff_path} ({len(clean_diff)} chars, extracted from {len(diff_text)}-char response)")
