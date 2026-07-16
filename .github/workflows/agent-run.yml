@@ -16,12 +16,11 @@ permissions:
   id-token: write          # Fulcio OIDC workload identity (delegation execution environment binding)
   issues: read             # read issue title / body (human-originated directive — untrusted content)
   pull-requests: write     # gh pr create
-  members: read            # REQUIRED: allows authorize.py to call the GitHub collaborator
-                           # permission API to verify the sender's repo permission level.
-                           # Without this, the authorization gate cannot verify permission
-                           # and will exit with: "authorization check misconfigured — token
-                           # lacks permission to verify sender" (HTTP 403, exit code 4).
-                           # This is a HARD REQUIREMENT, not optional hardening.
+                           # NOTE: authorize.py calls the GitHub collaborator permission API
+                           # (GET /repos/{owner}/{repo}/collaborators/{username}/permission).
+                           # This endpoint is accessible with the default GITHUB_TOKEN — no
+                           # extra permission key is required. The `members` PAT scope is NOT
+                           # a valid GitHub Actions workflow permission key.
 
 jobs:
   agent-run:
