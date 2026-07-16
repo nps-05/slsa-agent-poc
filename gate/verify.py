@@ -462,15 +462,29 @@ def check_2_rekor(commit_sha: str, attestation: dict) -> None:
     Evidence not in the transparency log cannot be independently verified.
     Exit 2 on failure.
 
-    Resolves UUID dynamically then calls rekor-cli get to confirm inclusion.
+    Prefers the UUID attest.py already resolved from its own cosign bundle
+    (attestation["rekorEntryUUID"]) — that's authoritative and doesn't
+    require re-deriving anything. Falls back to dynamic search / REKOR_UUID
+    only if the attestation itself didn't carry a UUID.
     """
-    uuid = resolve_rekor_uuid(commit_sha)
+    uuid = attestation.get("rekorEntryUUID", "").strip()
+
+    if uuid:
+        print(f"[gate/verify.py] Using Rekor UUID from delegation evidence: {uuid}")
+    else:
+        print(
+            "[gate/verify.py] No rekorEntryUUID in delegation evidence — "
+            "falling back to dynamic resolution.",
+            file=sys.stderr,
+        )
+        uuid = resolve_rekor_uuid(commit_sha)
 
     if not uuid:
         _fail(
             2,
-            "Cannot verify Rekor inclusion for delegation evidence: no UUID resolved "
-            "from search and REKOR_UUID env var is not set.",
+            "Cannot verify Rekor inclusion for delegation evidence: no UUID present "
+            "in the attestation, none resolved from search, and REKOR_UUID env var "
+            "is not set.",
             attestation,
             commit_sha,
         )
@@ -494,7 +508,6 @@ def check_2_rekor(commit_sha: str, attestation: dict) -> None:
     except json.JSONDecodeError:
         # rekor-cli returned non-JSON but exit 0 — still counts as found
         _ok("check2_rekor", f"Delegation evidence confirmed in Rekor (UUID {uuid}).")
-
 
 def check_3_model_allowlist(attestation: dict, commit_sha: str) -> None:
     """
