@@ -16,6 +16,7 @@ permissions:
   contents: read
   statuses: write
   pull-requests: read
+  actions: read      # needed to download artifacts from agent-run (different workflow run)
   id-token: write    # needed for cosign to sign the VSA (Divergence 2)
 
 jobs:
@@ -65,7 +66,7 @@ jobs:
       # the observer attestation is named "observer-attestation-<commit-sha>".
       # Both were uploaded by agent-run.yml.
       # ------------------------------------------------------------------
-      - name: Resolve attestation artifact names
+      - name: Resolve attestation artifact names and source run-id
         id: artifact-name
         env:
           GH_TOKEN: ${{ github.token }}
@@ -79,20 +80,47 @@ jobs:
           echo "Resolved agent artifact:    ${ARTIFACT_NAME}"
           echo "Resolved observer artifact: ${OBSERVER_ARTIFACT_NAME}"
 
+          # Find the agent-run workflow run-id that produced the artifact.
+          # We query all completed runs of agent-run.yml and look for the one
+          # whose head_sha matches the PR head SHA.  The artifact was uploaded
+          # by that run, so we need its id for cross-run download-artifact.
+          echo "Searching for agent-run workflow run for commit ${COMMIT_SHA}..."
+          AGENT_RUN_ID=$(gh api \
+            "repos/${{ github.repository }}/actions/workflows/agent-run.yml/runs?head_sha=${COMMIT_SHA}&per_page=5" \
+            --jq '.workflow_runs[] | select(.status == "completed") | .id' \
+            | head -n 1)
+
+          if [ -z "${AGENT_RUN_ID}" ]; then
+            echo "::error::No completed agent-run workflow run found for commit ${COMMIT_SHA}."
+            echo "::error::The agent-run job must complete before the merge gate can verify attestation artifacts."
+            exit 1
+          fi
+
+          echo "Found agent-run run-id: ${AGENT_RUN_ID}"
+          echo "agent_run_id=${AGENT_RUN_ID}" >> "$GITHUB_OUTPUT"
+
       # ------------------------------------------------------------------
       # 6. Download attestation artifacts
+      #
+      # Both artifacts were uploaded by agent-run.yml (a different workflow
+      # run).  download-artifact@v4 requires an explicit run-id + github-token
+      # to fetch artifacts that were not produced in the current run.
       # ------------------------------------------------------------------
       - name: Download agent attestation artifact
         uses: actions/download-artifact@v4
         with:
           name: ${{ steps.artifact-name.outputs.artifact_name }}
           path: /tmp/attestation
+          run-id: ${{ steps.artifact-name.outputs.agent_run_id }}
+          github-token: ${{ github.token }}
 
       - name: Download observer attestation artifact
         uses: actions/download-artifact@v4
         with:
           name: ${{ steps.artifact-name.outputs.observer_artifact_name }}
           path: /tmp/observer-attestation
+          run-id: ${{ steps.artifact-name.outputs.agent_run_id }}
+          github-token: ${{ github.token }}
         continue-on-error: true   # observer may be unavailable; gate warns but proceeds
 
       # ------------------------------------------------------------------
