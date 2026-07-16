@@ -180,7 +180,7 @@ def summarise_network() -> dict:
     """
     Return a summary of network endpoints contacted during the agent run.
 
-    For a PoC this is a static record of the known Anthropic API endpoint.
+    For a PoC this is a static record of the known Gemini API endpoint.
     A production observer would intercept egress via eBPF / transparent
     proxy and record actual DNS + IP + TLS SNI.
     """
@@ -334,6 +334,7 @@ def sign_with_cosign(statement: dict) -> dict:
         "--type", OBSERVER_PREDICATE_TYPE,
         "--bundle", bundle_path,
         "--yes",
+        "--new-bundle-format",
         stmt_path,
     ]
 

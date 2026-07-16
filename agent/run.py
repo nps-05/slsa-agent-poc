@@ -454,21 +454,17 @@ def call_gemini(
     """
     Call the Google Gemini API and return (response_text, model_version).
 
-    Parameters
-    ----------
-    model : str
-        Gemini model ID (e.g. "gemini-2.5-pro").
-    system : str
-        System prompt constraining the agent's behaviour.
-    directive : str
-        The wrapped directive text to pass as the user message.
+    ...
 
     Returns
     -------
     (response_text, model_version)
         response_text  — full text of the model's response.
-        model_version  — the model ID string (Gemini API does not echo a
-                         separate version string; we use the request model ID).
+        model_version  — the pinned version string from the Model resource
+                         metadata (e.g. "001"). generate_content's response
+                         does not carry this — response.model_version just
+                         echoes the request's model ID — so it's fetched via
+                         a separate models.get() call against the resource.
     """
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -480,6 +476,20 @@ def call_gemini(
 
     client = genai.Client(api_key=api_key)
 
+    # Fetch the Model resource to get its real pinned version (e.g. "001"),
+    # distinct from the generate_content response, which only echoes the
+    # request model ID.
+    try:
+        model_info = client.models.get(model=model)
+        model_version = getattr(model_info, "version", "") or model
+    except Exception as exc:
+        print(
+            f"[run.py] WARNING: Could not fetch model metadata for version "
+            f"lookup ({exc}). Falling back to model ID as version.",
+            file=sys.stderr,
+        )
+        model_version = model
+
     response = client.models.generate_content(
         model=model,
         contents=directive,
@@ -490,8 +500,6 @@ def call_gemini(
     )
 
     response_text = response.text or ""
-    # Gemini returns the model name used; fall back to the request model ID.
-    model_version = getattr(response, "model", model) or model
     return response_text, model_version
 
 
