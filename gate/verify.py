@@ -463,40 +463,30 @@ def check_2_rekor(commit_sha: str, attestation: dict) -> None:
     Evidence not in the transparency log cannot be independently verified.
     Exit 2 on failure.
 
-    Prefers the UUID attest.py already resolved from its own cosign bundle
-    (attestation["rekorEntryUUID"]) — that's authoritative and doesn't
-    require re-deriving anything. Falls back to dynamic search / REKOR_UUID
-    only if the attestation itself didn't carry a UUID.
+    Uses the Rekor log index attest.py already resolved from its own cosign
+    bundle (attestation["rekorLogIndex"]) — the new Sigstore bundle format
+    doesn't carry a UUID field, only (logId, logIndex), so log index is the
+    reliable identifier here, not a derived UUID.
     """
-    uuid = attestation.get("rekorEntryUUID", "").strip()
+    log_index = attestation.get("rekorLogIndex", -1)
 
-    if uuid:
-        print(f"[gate/verify.py] Using Rekor UUID from delegation evidence: {uuid}")
-    else:
-        print(
-            "[gate/verify.py] No rekorEntryUUID in delegation evidence — "
-            "falling back to dynamic resolution.",
-            file=sys.stderr,
-        )
-        uuid = resolve_rekor_uuid(commit_sha)
-
-    if not uuid:
+    if not isinstance(log_index, int) or log_index < 0:
         _fail(
             2,
-            "Cannot verify Rekor inclusion for delegation evidence: no UUID present "
-            "in the attestation, none resolved from search, and REKOR_UUID env var "
-            "is not set.",
+            "Cannot verify Rekor inclusion for delegation evidence: no valid "
+            "rekorLogIndex present in the attestation (cosign bundle parsing "
+            "may have failed upstream in attest.py).",
             attestation,
             commit_sha,
         )
 
-    print(f"[gate/verify.py] Verifying Rekor inclusion for delegation evidence UUID {uuid}…")
-    result = _run(["rekor-cli", "get", "--uuid", uuid, "--format", "json"])
+    print(f"[gate/verify.py] Verifying Rekor inclusion for delegation evidence at log index {log_index}…")
+    result = _run(["rekor-cli", "get", "--log-index", str(log_index), "--format", "json"])
 
     if result.returncode != 0:
         _fail(
             2,
-            f"rekor-cli get failed (exit {result.returncode}) for UUID {uuid}:\n"
+            f"rekor-cli get failed (exit {result.returncode}) for log index {log_index}:\n"
             f"{result.stderr}",
             attestation,
             commit_sha,
@@ -504,11 +494,11 @@ def check_2_rekor(commit_sha: str, attestation: dict) -> None:
 
     try:
         entry = json.loads(result.stdout)
-        log_index = entry.get("LogIndex", entry.get("logIndex", "?"))
-        _ok("check2_rekor", f"Delegation evidence confirmed in Rekor (log index {log_index}, UUID {uuid}).")
+        entry_uuid = entry.get("UUID", entry.get("uuid", "?"))
+        _ok("check2_rekor", f"Delegation evidence confirmed in Rekor (log index {log_index}, UUID {entry_uuid}).")
     except json.JSONDecodeError:
         # rekor-cli returned non-JSON but exit 0 — still counts as found
-        _ok("check2_rekor", f"Delegation evidence confirmed in Rekor (UUID {uuid}).")
+        _ok("check2_rekor", f"Delegation evidence confirmed in Rekor (log index {log_index}).")
 
 def check_3_model_allowlist(attestation: dict, commit_sha: str) -> None:
     """
