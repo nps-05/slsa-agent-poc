@@ -157,6 +157,17 @@ jobs:
       - name: Apply agent patch
         run: |
           if [ -s /tmp/agent.patch ]; then
+            # Pre-create parent directories for any new files in the patch.
+            # git apply fails with "No such file or directory" when the target
+            # directory doesn't exist yet (e.g. the agent creates docs/foo.md
+            # but docs/ doesn't exist in the repo).
+            grep '^+++ b/' /tmp/agent.patch | sed 's|^+++ b/||' | while IFS= read -r f; do
+              parent="$(dirname "$f")"
+              if [ "$parent" != "." ] && [ ! -d "$parent" ]; then
+                echo "Creating directory: $parent"
+                mkdir -p "$parent"
+              fi
+            done
             git apply --verbose /tmp/agent.patch
           else
             echo "Agent produced an empty patch — nothing to apply."
