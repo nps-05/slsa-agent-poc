@@ -114,6 +114,45 @@ def scan_for_injection(text: str) -> bool:
     return False
 
 
+def extract_diff(raw: str) -> str:
+    """
+    Extract a clean unified diff from a raw model response.
+
+    Models (especially smaller/flash variants) frequently wrap the diff in
+    markdown code fences (```diff ... ``` or ``` ... ```) and may prepend or
+    append prose.  This function:
+
+    1. Strips any ```diff or ``` fences.
+    2. Finds the first line that starts a unified diff header (``diff --git``
+       or ``--- ``) and returns everything from that line onward, trimmed of
+       trailing whitespace.
+    3. Falls back to returning the stripped raw text if no diff header is
+       found, so the write always succeeds (git apply will then report the
+       real problem rather than a confusing empty-file error).
+    """
+    # Remove markdown code fences (```diff, ```patch, ``` etc.)
+    # Strategy: if the text contains ``` fences, extract the content inside.
+    fence_pattern = re.compile(
+        r"```(?:diff|patch|text|)?\n(.*?)```", re.DOTALL
+    )
+    fence_match = fence_pattern.search(raw)
+    if fence_match:
+        candidate = fence_match.group(1)
+    else:
+        candidate = raw
+
+    # Find the first real diff header line.
+    lines = candidate.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("diff --git ") or (
+            line.startswith("--- ") and i + 1 < len(lines) and lines[i + 1].startswith("+++ ")
+        ):
+            return "\n".join(lines[i:]).rstrip() + "\n"
+
+    # No recognisable diff header — return stripped candidate as-is.
+    return candidate.strip() + "\n"
+
+
 def hash_prompt(text: str) -> str:
     """Return lowercase hex SHA-256 digest of *text* encoded as UTF-8."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -356,10 +395,12 @@ def main() -> None:
     diff_text, model_version = call_gemini(agent_model, system_prompt, wrapped_directive)
     print(f"[run.py] Delegated capability responded (version={model_version}), diff length={len(diff_text)} chars")
 
-    # Write the raw diff so the workflow can apply it
+    # Extract clean unified diff (strip markdown fences / prose the model may
+    # have added around the actual diff content) then write it.
+    clean_diff = extract_diff(diff_text)
     diff_path = Path("/tmp/agent.patch")
-    diff_path.write_text(diff_text, encoding="utf-8")
-    print(f"[run.py] Patch written to {diff_path}")
+    diff_path.write_text(clean_diff, encoding="utf-8")
+    print(f"[run.py] Patch written to {diff_path} ({len(clean_diff)} chars, extracted from {len(diff_text)}-char response)")
 
     # ------------------------------------------------------------------
     # 6. Scope compliance check (G6) — against envelope's resolvedScope
