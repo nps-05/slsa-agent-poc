@@ -226,6 +226,52 @@ def fix_hunk_headers(diff: str) -> str:
     return "\n".join(out_lines)
 
 
+def fix_new_file_mode(diff: str, existing_files: set[str]) -> str:
+    """
+    Remove spurious ``new file mode`` headers for files that already exist.
+
+    When the model is given an empty (0-byte) existing file it tends to
+    generate a ``new file mode 100644`` + ``--- /dev/null`` diff for it.
+    ``git apply`` then fails with "already exists in working directory".
+
+    This function:
+    - Strips ``new file mode 100644`` lines for paths in *existing_files*.
+    - Rewrites ``--- /dev/null`` → ``--- a/<path>`` for those same paths.
+    """
+    if not existing_files:
+        return diff
+
+    lines = diff.split("\n")
+    out: list[str] = []
+    current_file: str | None = None
+
+    for line in lines:
+        # Track which file the current diff block belongs to.
+        dg = re.match(r"^diff --git a/(.+) b/(.+)$", line)
+        if dg:
+            current_file = dg.group(2)
+            out.append(line)
+            continue
+
+        # Drop 'new file mode' for files that already exist.
+        if line.startswith("new file mode ") and current_file in existing_files:
+            print(
+                f"[run.py] Stripping spurious 'new file mode' for "
+                f"existing file: {current_file}"
+            )
+            continue
+
+        # Rewrite '--- /dev/null' → '--- a/<path>' for existing files.
+        if line == "--- /dev/null" and current_file in existing_files:
+            out.append(f"--- a/{current_file}")
+            continue
+
+        out.append(line)
+
+    return "\n".join(out)
+
+
+
 def hash_prompt(text: str) -> str:
     """Return lowercase hex SHA-256 digest of *text* encoded as UTF-8."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -357,7 +403,16 @@ def build_system_prompt(
             "use `--- a/<path>` format (not /dev/null) for it.\n"
         )
         for path, content in workspace_files.items():
-            prompt += f"\n=== {path} ===\n{content}\n=== END {path} ===\n"
+            if content:
+                prompt += f"\n=== {path} ===\n{content}\n=== END {path} ===\n"
+            else:
+                prompt += (
+                    f"\n=== {path} === (EXISTING FILE — currently empty, 0 bytes) "
+                    f"\n=== END {path} ===\n"
+                    f"NOTE: {path} ALREADY EXISTS in the repo (it is empty). "
+                    f"You MUST use `--- a/{path}` (NOT /dev/null) and must NOT "
+                    f"include a 'new file mode' line.\n"
+                )
         prompt += "\n"
     else:
         prompt += (
@@ -541,11 +596,16 @@ def main() -> None:
     # Extract clean unified diff (strip markdown fences / prose the model may
     # have added around the actual diff content), fix any incorrect @@ hunk
     # line counts (LLMs routinely miscalculate these, causing git apply to
-    # report 'corrupt patch'), then write the result.
-    clean_diff = fix_hunk_headers(extract_diff(diff_text))
+    # report 'corrupt patch'), and fix any 'new file mode' headers for files
+    # that already exist in the working directory, then write the result.
+    clean_diff = fix_new_file_mode(
+        fix_hunk_headers(extract_diff(diff_text)),
+        set(workspace_files.keys()),
+    )
     diff_path = Path("/tmp/agent.patch")
     diff_path.write_text(clean_diff, encoding="utf-8")
     print(f"[run.py] Patch written to {diff_path} ({len(clean_diff)} chars, extracted from {len(diff_text)}-char response)")
+
 
     # ------------------------------------------------------------------
     # 6. Scope compliance check (G6) — against envelope's resolvedScope

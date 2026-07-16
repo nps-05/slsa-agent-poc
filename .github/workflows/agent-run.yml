@@ -154,7 +154,11 @@ jobs:
       # 6. Apply the patch produced by the agent
       # ------------------------------------------------------------------
       - name: Debug patch content
-        run: cat -A /tmp/agent.patch
+        run: |
+          echo "=== PATCH CONTENT ==="
+          cat -A /tmp/agent.patch
+          echo "=== GIT APPLY CHECK ==="
+          git apply --check --verbose /tmp/agent.patch 2>&1 || true
 
       - name: Apply agent patch
         run: |
