@@ -153,6 +153,74 @@ def extract_diff(raw: str) -> str:
     return candidate.strip() + "\n"
 
 
+# Matches the @@ -old_start[,old_count] +new_start[,new_count] @@ [context] header.
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)")
+
+
+def fix_hunk_headers(diff: str) -> str:
+    """
+    Recompute the line counts in every @@ hunk header from actual content.
+
+    LLMs routinely miscalculate the old/new line counts that appear inside
+    @@ ... @@ markers, causing ``git apply`` to reject the patch as
+    'corrupt patch at line N'.  This function walks each hunk, counts
+    context/removed lines (old count) and context/added lines (new count),
+    then rewrites the @@ header with the correct values.
+
+    Convention (mirrors git's own output):
+    - Omit ,1 when count == 1  (e.g. ``@@ -5 +5,3 @@``)
+    - Use -0,0 for new-file hunks that have no old content
+    """
+    out_lines: list[str] = []
+    lines = diff.split("\n")
+    i = 0
+    while i < len(lines):
+        m = _HUNK_RE.match(lines[i])
+        if not m:
+            out_lines.append(lines[i])
+            i += 1
+            continue
+
+        old_start = m.group(1)
+        new_start = m.group(2)
+        suffix = m.group(3)  # optional function-name hint after @@
+
+        # Walk the hunk body until the next hunk/file header or EOF.
+        j = i + 1
+        old_count = 0
+        new_count = 0
+        while j < len(lines):
+            hl = lines[j]
+            if hl.startswith("@@") or hl.startswith("diff "):
+                break
+            if hl.startswith("-"):
+                old_count += 1
+            elif hl.startswith("+"):
+                new_count += 1
+            elif hl.startswith("\\"):
+                pass  # "\ No newline at end of file" — not a content line
+            else:
+                # context line (blank lines appear as '' after split)
+                old_count += 1
+                new_count += 1
+            j += 1
+
+        # Reconstruct header, omitting ,1 per git convention.
+        def _fmt(start: str, count: int, sign: str) -> str:
+            if count == 0:
+                return f"{sign}{start},0"
+            if count == 1:
+                return f"{sign}{start}"
+            return f"{sign}{start},{count}"
+
+        old_part = _fmt(old_start, old_count, "-")
+        new_part = _fmt(new_start, new_count, "+")
+        out_lines.append(f"@@ {old_part} {new_part} @@{suffix}")
+        i += 1
+
+    return "\n".join(out_lines)
+
+
 def hash_prompt(text: str) -> str:
     """Return lowercase hex SHA-256 digest of *text* encoded as UTF-8."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -408,8 +476,10 @@ def main() -> None:
     print(f"[run.py] Delegated capability responded (version={model_version}), diff length={len(diff_text)} chars")
 
     # Extract clean unified diff (strip markdown fences / prose the model may
-    # have added around the actual diff content) then write it.
-    clean_diff = extract_diff(diff_text)
+    # have added around the actual diff content), fix any incorrect @@ hunk
+    # line counts (LLMs routinely miscalculate these, causing git apply to
+    # report 'corrupt patch'), then write the result.
+    clean_diff = fix_hunk_headers(extract_diff(diff_text))
     diff_path = Path("/tmp/agent.patch")
     diff_path.write_text(clean_diff, encoding="utf-8")
     print(f"[run.py] Patch written to {diff_path} ({len(clean_diff)} chars, extracted from {len(diff_text)}-char response)")
