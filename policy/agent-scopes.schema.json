@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/slsa-agent/policy/agent-scopes/v0.1",
+  "title": "Agent Scope Policy",
+  "description": "Schema for policy/agent-scopes.yml. Maps label names to authorization scope policies. Changes to this file require PR review — the same accountability path as code changes. Each policy entry defines the exact scope a verified human grants when they apply the corresponding label. Free-text content (issue body, comments) never overrides these entries.",
+  "type": "object",
+  "required": ["policies"],
+  "additionalProperties": false,
+  "properties": {
+    "policies": {
+      "type": "object",
+      "description": "Map of label names to scope policy objects. A label with no entry here causes the authorization gate to fail closed — the agent will not run.",
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/ScopePolicy"
+      }
+    }
+  },
+  "$defs": {
+    "ScopePolicy": {
+      "type": "object",
+      "description": "Scope policy for a single label. Defines the exact file paths, tools, and network access the delegated execution is authorized to use.",
+      "required": ["allowedPaths", "allowedTools", "networkPolicy"],
+      "additionalProperties": false,
+      "properties": {
+        "allowedPaths": {
+          "type": "array",
+          "description": "Glob patterns (fnmatch-style) of repository-relative file paths the agent is authorized to modify. Must be non-empty — an empty list means no files are permitted.",
+          "items": {"type": "string"},
+          "minItems": 1,
+          "examples": [["docs/**", "tests/**"]]
+        },
+        "allowedTools": {
+          "type": "array",
+          "description": "Tools the delegated execution is authorized to invoke. Must be non-empty.",
+          "items": {"type": "string"},
+          "minItems": 1,
+          "examples": [["file-edit-via-diff"]]
+        },
+        "networkPolicy": {
+          "type": "object",
+          "description": "Network access policy for the delegated execution.",
+          "required": ["egress", "allowedEndpoints"],
+          "additionalProperties": false,
+          "properties": {
+            "egress": {
+              "type": "string",
+              "enum": ["api-only", "none", "unrestricted"],
+              "description": "'api-only' permits only the declared allowedEndpoints. 'none' disallows all network. 'unrestricted' is reserved for future use."
+            },
+            "allowedEndpoints": {
+              "type": "array",
+              "description": "Allowed egress endpoints when egress is 'api-only'. Must be empty when egress is 'none'.",
+              "items": {"type": "string", "format": "uri"},
+              "examples": [["https://api.anthropic.com"]]
+            }
+          }
+        }
+      }
+    }
+  }
+}

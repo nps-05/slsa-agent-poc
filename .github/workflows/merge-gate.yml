@@ -1,0 +1,141 @@
+name: Merge Gate
+
+# Required status check on every pull request.
+# Downloads the signed delegation-evidence attestation from the agent-run job
+# and runs gate/verify.py through all 7 delegation-contract checks.
+#
+# Task 3: REKOR_UUID is NO LONGER passed as an env var.  gate/verify.py now
+# calls fetch_rekor_uuid_by_commit() internally using rekor-cli search.
+on:
+  pull_request:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+  statuses: write
+  pull-requests: read
+  id-token: write    # needed for cosign to sign the VSA (Divergence 2)
+
+jobs:
+  verify-attestation:
+    name: Verify Delegation Evidence (8 contract checks)
+    runs-on: ubuntu-latest
+
+    steps:
+      # ------------------------------------------------------------------
+      # 1. Checkout (needed for allowlist/models.json)
+      # ------------------------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ------------------------------------------------------------------
+      # 2. Set up Python 3.12
+      # ------------------------------------------------------------------
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # ------------------------------------------------------------------
+      # 3. Install cosign
+      # ------------------------------------------------------------------
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: "v2.4.1"
+
+      # ------------------------------------------------------------------
+      # 4. Install rekor-cli (needed for dynamic UUID lookup, Task 3)
+      # ------------------------------------------------------------------
+      - name: Install rekor-cli
+        run: |
+          REKOR_VERSION="v1.3.6"
+          curl -sSfL \
+            "https://github.com/sigstore/rekor/releases/download/${REKOR_VERSION}/rekor-cli-linux-amd64" \
+            -o /usr/local/bin/rekor-cli
+          chmod +x /usr/local/bin/rekor-cli
+          rekor-cli version
+
+      # ------------------------------------------------------------------
+      # 5. Resolve the attestation artifact names
+      #
+      # The agent attestation is named "agent-attestation-<commit-sha>" and
+      # the observer attestation is named "observer-attestation-<commit-sha>".
+      # Both were uploaded by agent-run.yml.
+      # ------------------------------------------------------------------
+      - name: Resolve attestation artifact names
+        id: artifact-name
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          COMMIT_SHA="${{ github.event.pull_request.head.sha }}"
+          ARTIFACT_NAME="agent-attestation-${COMMIT_SHA}"
+          OBSERVER_ARTIFACT_NAME="observer-attestation-${COMMIT_SHA}"
+          echo "artifact_name=${ARTIFACT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "observer_artifact_name=${OBSERVER_ARTIFACT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Resolved agent artifact:    ${ARTIFACT_NAME}"
+          echo "Resolved observer artifact: ${OBSERVER_ARTIFACT_NAME}"
+
+      # ------------------------------------------------------------------
+      # 6. Download attestation artifacts
+      # ------------------------------------------------------------------
+      - name: Download agent attestation artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.artifact-name.outputs.artifact_name }}
+          path: /tmp/attestation
+
+      - name: Download observer attestation artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.artifact-name.outputs.observer_artifact_name }}
+          path: /tmp/observer-attestation
+        continue-on-error: true   # observer may be unavailable; gate warns but proceeds
+
+      # ------------------------------------------------------------------
+      # 7. Run gate/verify.py
+      #
+      # Task 3: REKOR_UUID is intentionally NOT set here.
+      # gate/verify.py resolves the UUID via rekor-cli search internally,
+      # using fetch_rekor_uuid_by_commit(commit_sha).
+      #
+      # Divergence 2: gate now emits a signed VSA after all checks.
+      # Gap 5: PR_NUMBER passed so gate can fetch reviewer approvals.
+      # ------------------------------------------------------------------
+      - name: Run merge gate
+        id: gate
+        env:
+          ATTESTATION_PATH: /tmp/attestation/agent-attestation.json
+          EXPECTED_COMMIT: ${{ steps.artifact-name.outputs.commit_sha }}
+          # Observer attestation for VSA inputAttestations (Divergence 2)
+          OBSERVER_ATTESTATION_PATH: /tmp/observer-attestation/observer-attestation.jsonl
+          OBSERVER_REKOR_LOG_INDEX: ""   # gate reads from observer bundle if needed
+          # Gap 5: reviewer binding check
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          # POLICY_PATH: path to policy/agent-scopes.yml for check 8 (policy SHA verification).
+          # The gate re-hashes the file and compares against the attested policySha in the envelope.
+          POLICY_PATH: policy/agent-scopes.yml
+          # REKOR_UUID deliberately omitted — gate resolves dynamically (Task 3)
+          # It may be set as an emergency override in repository secrets if needed.
+          REKOR_UUID: ${{ secrets.REKOR_UUID_OVERRIDE }}
+        run: |
+          python gate/verify.py
+          echo "::notice::All 8 delegation-contract terms verified. PR is compliant and safe to merge."
+
+      # ------------------------------------------------------------------
+      # 8. Upload VSA artifact (Divergence 2)
+      # ------------------------------------------------------------------
+      - name: Upload VSA artifact
+        if: always()   # upload VSA even if gate fails (fail-closed audit trail)
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-vsa-${{ steps.artifact-name.outputs.commit_sha }}
+          path: /tmp/gate-vsa.json
+          retention-days: 90
+          if-no-files-found: warn

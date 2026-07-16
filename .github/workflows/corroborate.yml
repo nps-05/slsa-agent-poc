@@ -1,0 +1,25 @@
+# MOVED — Build Track Corroboration (out of scope for Source Track paper)
+#
+# This workflow has been relocated to:
+#   future-work/corroboration/corroborate.yml
+#
+# Build corroboration is out of scope for this paper, which covers
+# SLSA Source Track only.  See future-work/corroboration/README.md.
+#
+# This file is intentionally left as a redirect stub so existing
+# workflow_run references do not cause parse errors.  It has no
+# active trigger and performs no work.
+
+name: "Corroborate [MOVED — see future-work/corroboration]"
+
+on:
+  workflow_dispatch:  # manual only — not wired to any automation
+
+jobs:
+  redirect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: This workflow has moved
+        run: |
+          echo "Build-track corroboration is out of scope for the Source Track paper."
+          echo "See future-work/corroboration/corroborate.yml and future-work/corroboration/README.md"

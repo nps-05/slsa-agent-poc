@@ -1,0 +1,7 @@
+{
+  "approved_models": [
+    { "model": "gemini-2.5-pro",   "version": "001" },
+    { "model": "gemini-2.5-flash", "version": "001" }
+  ],
+  "_comment": "Approved-capabilities allowlist. Gate check 3 (exit 3) validates both 'model' and 'version' as a composite against this list (G2 — evidence of what capability/tool was granted under the delegation). Each entry must have both fields. Add entries only after security review — a new entry authorizes that capability for use under all future delegations."
+}

@@ -1,0 +1,249 @@
+# Moved from .github/workflows/corroborate.yml
+#
+# Build corroboration (Build Track) is out of scope for this paper.
+# See future-work/corroboration/ for context.
+#
+# This file is preserved here verbatim as it was prior to the Source Track
+# refactor. It is NOT wired into any workflow trigger in its current location.
+#
+# ─────────────────────────────────────────────────────────────────────────────
+# ORIGINAL CONTENT BELOW
+# ─────────────────────────────────────────────────────────────────────────────
+name: Corroborate (FUTURE WORK — Build Track, out of scope)
+
+# This workflow implements two distinct integrity checks per §5.2 and §6.3:
+#
+# 1. SOURCE INTEGRITY (retained from original): two independent tree-hash jobs
+#    verify the working-tree has not been tampered with. This is a source-
+#    integrity check only — it is NOT build corroboration.
+#
+# 2. BUILD CORROBORATION (§5.2 / §6.3): two independent build jobs each
+#    produce the artifact from the same pinned commit SHA on separate runners
+#    with NO shared cache.  A third job compares output digests and emits a
+#    signed build-corroboration/v0 predicate. Directly mitigates Mini
+#    Shai-Hulud (compromised CI pipeline emitting valid attestations for
+#    malicious artifacts).
+#
+# NOTE: This workflow is preserved for future Build Track work and is not
+# active in the Source Track PoC.
+on:
+  workflow_dispatch:  # manual trigger only — not wired to agent-run
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+
+jobs:
+  source-integrity-a:
+    name: "Source Integrity A (tree-hash)"
+    runs-on: ubuntu-latest
+    outputs:
+      tree_digest: ${{ steps.hash.outputs.tree_digest }}
+
+    steps:
+      - name: Checkout repository at agent commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+
+      - name: Compute full tree digest (A)
+        id: hash
+        run: |
+          DIGEST=$(find . -not -path './.git/*' -type f \
+            | sort \
+            | xargs sha256sum \
+            | sha256sum \
+            | awk '{print $1}')
+          echo "tree_digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "Source Integrity A tree digest: ${DIGEST}"
+
+  source-integrity-b:
+    name: "Source Integrity B (tree-hash)"
+    runs-on: ubuntu-latest
+    outputs:
+      tree_digest: ${{ steps.hash.outputs.tree_digest }}
+
+    steps:
+      - name: Checkout repository at agent commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+
+      - name: Compute full tree digest (B)
+        id: hash
+        run: |
+          DIGEST=$(find . -not -path './.git/*' -type f \
+            | sort \
+            | xargs sha256sum \
+            | sha256sum \
+            | awk '{print $1}')
+          echo "tree_digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+          echo "Source Integrity B tree digest: ${DIGEST}"
+
+  compare-source-integrity:
+    name: "Compare Source Integrity Digests"
+    runs-on: ubuntu-latest
+    needs: [source-integrity-a, source-integrity-b]
+
+    steps:
+      - name: Compare source-integrity tree digests
+        run: |
+          DIGEST_A="${{ needs.source-integrity-a.outputs.tree_digest }}"
+          DIGEST_B="${{ needs.source-integrity-b.outputs.tree_digest }}"
+          echo "Source Integrity A: ${DIGEST_A}"
+          echo "Source Integrity B: ${DIGEST_B}"
+          if [ "${DIGEST_A}" != "${DIGEST_B}" ]; then
+            echo "::error::Source-integrity tree digest mismatch!"
+            exit 1
+          fi
+          echo "::notice::Source-integrity digests match: ${DIGEST_A}"
+
+  build-a:
+    name: "Build Corroboration — Builder A"
+    runs-on: ubuntu-latest
+    outputs:
+      result_digest: ${{ steps.build.outputs.result_digest }}
+      builder_id: ${{ steps.meta.outputs.builder_id }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Record builder identity
+        id: meta
+        run: |
+          echo "builder_id=github-actions/$(uname -n)/runner-a" >> "$GITHUB_OUTPUT"
+      - name: Build artifact (Builder A)
+        id: build
+        run: |
+          pip install --no-cache-dir build wheel 2>/dev/null || true
+          if [ -f Makefile ] && grep -q "^build:" Makefile; then
+            make build
+          elif [ -f pyproject.toml ] || [ -f setup.py ]; then
+            python -m build --no-isolation --outdir /tmp/dist-a/
+          else
+            find . -not -path './.git/*' -type f | sort | xargs sha256sum > /tmp/dist-a-manifest.txt
+          fi
+          if [ -d /tmp/dist-a ]; then
+            RESULT_DIGEST=$(find /tmp/dist-a -type f | sort | xargs sha256sum | sha256sum | awk '{print $1}')
+          else
+            RESULT_DIGEST=$(sha256sum /tmp/dist-a-manifest.txt | awk '{print $1}')
+          fi
+          echo "result_digest=${RESULT_DIGEST}" >> "$GITHUB_OUTPUT"
+
+  build-b:
+    name: "Build Corroboration — Builder B"
+    runs-on: ubuntu-latest
+    outputs:
+      result_digest: ${{ steps.build.outputs.result_digest }}
+      builder_id: ${{ steps.meta.outputs.builder_id }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Record builder identity
+        id: meta
+        run: |
+          echo "builder_id=github-actions/$(uname -n)/runner-b" >> "$GITHUB_OUTPUT"
+      - name: Build artifact (Builder B)
+        id: build
+        run: |
+          pip install --no-cache-dir build wheel 2>/dev/null || true
+          if [ -f Makefile ] && grep -q "^build:" Makefile; then
+            make build
+          elif [ -f pyproject.toml ] || [ -f setup.py ]; then
+            python -m build --no-isolation --outdir /tmp/dist-b/
+          else
+            find . -not -path './.git/*' -type f | sort | xargs sha256sum > /tmp/dist-b-manifest.txt
+          fi
+          if [ -d /tmp/dist-b ]; then
+            RESULT_DIGEST=$(find /tmp/dist-b -type f | sort | xargs sha256sum | sha256sum | awk '{print $1}')
+          else
+            RESULT_DIGEST=$(sha256sum /tmp/dist-b-manifest.txt | awk '{print $1}')
+          fi
+          echo "result_digest=${RESULT_DIGEST}" >> "$GITHUB_OUTPUT"
+
+  compare-and-attest:
+    name: "Compare Build Digests & Emit Corroboration Predicate"
+    runs-on: ubuntu-latest
+    needs: [build-a, build-b]
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: "v2.4.1"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compare build digests and emit corroboration predicate
+        id: corroborate
+        env:
+          DIGEST_A: ${{ needs.build-a.outputs.result_digest }}
+          DIGEST_B: ${{ needs.build-b.outputs.result_digest }}
+          BUILDER_A_ID: ${{ needs.build-a.outputs.builder_id }}
+          BUILDER_B_ID: ${{ needs.build-b.outputs.builder_id }}
+          SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, subprocess, sys, tempfile
+          from datetime import datetime, timezone
+
+          digest_a   = os.environ["DIGEST_A"]
+          digest_b   = os.environ["DIGEST_B"]
+          builder_a  = os.environ["BUILDER_A_ID"]
+          builder_b  = os.environ["BUILDER_B_ID"]
+          src_commit = os.environ["SOURCE_COMMIT"]
+          match      = (digest_a == digest_b)
+          repository = os.environ.get("GITHUB_REPOSITORY", "")
+          server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+
+          predicate = {
+            "_type": "https://in-toto.io/Statement/v1",
+            "subject": [{"name": f"git+{server_url}/{repository}@refs/heads/main", "digest": {"sha1": src_commit}}],
+            "predicateType": "https://example.com/slsa-agent/predicates/build-corroboration/v0",
+            "predicate": {
+              "corroboration": "2-of-2",
+              "match": match,
+              "builders": [
+                {"id": builder_a, "independence": "separate-runners-no-shared-cache", "resultDigest": {"sha256": digest_a}},
+                {"id": builder_b, "independence": "separate-runners-no-shared-cache", "resultDigest": {"sha256": digest_b}},
+              ],
+              "sourceVerified": {"gitCommit": src_commit},
+              "timeVerified": datetime.now(timezone.utc).isoformat(),
+            },
+          }
+
+          pred_path = "/tmp/build-corroboration.json"
+          with open(pred_path, "w") as f:
+            json.dump(predicate, f, indent=2)
+
+          cmd = ["cosign", "attest-blob", "--predicate", pred_path,
+                 "--type", "https://example.com/slsa-agent/predicates/build-corroboration/v0",
+                 "--bundle", "/tmp/build-corroboration-bundle.json", "--yes", pred_path]
+          result = subprocess.run(cmd, capture_output=True, text=True)
+          if result.returncode != 0:
+            print(f"WARNING: cosign signing failed — {result.stderr}", file=sys.stderr)
+          else:
+            print("Corroboration predicate signed and uploaded to Rekor.")
+
+          if not match:
+            print("::error::Build corroboration FAILED — digest mismatch!", file=sys.stderr)
+            sys.exit(1)
+          print(f"::notice::Build corroboration PASSED: {digest_a}")
+          PYEOF

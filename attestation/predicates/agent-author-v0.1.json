@@ -1,0 +1,284 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/slsa-agent/predicates/agent-author/v0.1",
+  "title": "Delegation Evidence Predicate v0.1",
+  "description": "In-toto predicate recording delegation evidence for AI-assisted source changes under SLSA Source Track. The predicate answers a single question: did the AI-assisted execution stay within the scope explicitly authorized by the human who triggered it? The accountable party is always the human (boundHuman); the AI execution mechanism is never a trust subject.",
+  "type": "object",
+  "required": ["boundHuman", "authorizationEnvelope", "delegationContract", "agent", "prompt", "scope", "buildContext", "processAttestation"],
+  "additionalProperties": false,
+  "properties": {
+
+    "boundHuman": {
+      "type": "object",
+      "description": "PRIMARY FIELD. The human whose authorization this entire delegation operates under. boundHuman.actor is populated FROM the authorizationEnvelope.humanSubject field — it is NOT derived from workflow env vars or issue metadata. Every other field in this predicate is evidence that the delegated execution stayed within what this person explicitly authorized. The gate treats the boundHuman as the sole accountable party — not the AI model.",
+      "required": ["actor", "directiveRef", "bindingProof"],
+      "additionalProperties": false,
+      "properties": {
+        "actor": {
+          "type": "string",
+          "description": "GitHub username of the human who opened or labelled the triggering issue. This is the person whose authorization scope the delegation operates under.",
+          "examples": ["alice"]
+        },
+        "directiveRef": {
+          "type": "string",
+          "description": "The human-originated trigger that scoped this delegation. A stable reference to the issue or task that established the delegation (e.g. GitHub issue URL). Everything the AI execution mechanism did must be traceable back to this trigger.",
+          "examples": ["https://github.com/org/repo/issues/42", "issues/42"]
+        },
+        "bindingProof": {
+          "type": "string",
+          "format": "uri",
+          "description": "A verifiable URI binding the human actor claim to this specific delegation invocation. For PoC: a constructed URI embedding the GitHub OIDC actor claim and run ID. TODO: production would use a dedicated SSO binding claim signed by the IdP, not a self-asserted URI.",
+          "examples": ["https://github.com/alice?oidc_issuer=https://token.actions.githubusercontent.com&run_id=12345678"]
+        }
+      }
+    },
+
+    "authorizationEnvelope": {
+      "type": "object",
+      "description": "ACTUAL G5 ARTIFACT. The authorization envelope produced by agent/authorize.py from privileged GitHub event signals. Records the structural boundary between human-authorized intent and untrusted external content. Free-text content (issue body, comments) never contributes to this field. Gate check 8 verifies humanSubject, labelAppliedBy, policySha, and resolvedScope independently against the policy file.",
+      "required": ["humanSubject", "permissionLevelAtTrigger", "label", "labelAppliedBy", "policySha", "resolvedScope"],
+      "additionalProperties": false,
+      "properties": {
+        "humanSubject": {
+          "type": "string",
+          "description": "GitHub login of the verified human sender who triggered the workflow. Sourced from github.event.sender.login (privileged signal). Bots and Apps are rejected before this field is populated.",
+          "examples": ["alice"]
+        },
+        "permissionLevelAtTrigger": {
+          "type": "string",
+          "enum": ["write", "maintain", "admin"],
+          "description": "Repository permission level of humanSubject at the time they triggered the workflow, verified via the GitHub API. 'read' and 'none' are rejected outright — they never populate this field."
+        },
+        "label": {
+          "type": "string",
+          "description": "The exact label name that triggered the workflow. Used to look up the policy entry in policy/agent-scopes.yml.",
+          "examples": ["agent-task", "agent-task:full-scope"]
+        },
+        "labelAppliedBy": {
+          "type": "string",
+          "description": "GitHub login of the actor who applied the triggering label. Must match humanSubject. A bot or automation applying the label does NOT satisfy the authorization gate even if it holds write permission.",
+          "examples": ["alice"]
+        },
+        "policySha": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "SHA-256 of policy/agent-scopes.yml at the time of authorization. Gate check 8 re-hashes the policy file and compares against this value to detect stale or substituted policy."
+        },
+        "resolvedScope": {
+          "type": "object",
+          "description": "The scope resolved from policy/agent-scopes.yml for the triggering label. This is the authoritative source for delegationContract.authorizedScope and scope.allowedPaths.",
+          "required": ["paths", "tools", "network"],
+          "additionalProperties": false,
+          "properties": {
+            "paths": {
+              "type": "array",
+              "items": {"type": "string"},
+              "minItems": 1,
+              "description": "Glob patterns from the policy entry."
+            },
+            "tools": {
+              "type": "array",
+              "items": {"type": "string"},
+              "minItems": 1
+            },
+            "network": {
+              "type": "object",
+              "description": "Network policy from the policy entry."
+            }
+          }
+        }
+      }
+    },
+
+    "delegationContract": {
+      "type": "object",
+      "description": "The terms of the delegation contract as authorized by boundHuman. These fields define what the AI execution mechanism was explicitly permitted to do. Gate checks 4–6 verify that these terms were not exceeded.",
+      "required": ["authorizedScope", "authorizedTools", "networkPolicy"],
+      "additionalProperties": false,
+      "properties": {
+        "authorizedScope": {
+          "type": "array",
+          "description": "File/path globs that boundHuman authorized the execution mechanism to modify. Gate check 4 independently re-derives scope compliance using fnmatch against these patterns (G6 — no evidence of what the delegated execution actually did within granted scope).",
+          "items": {"type": "string"},
+          "examples": [["src/**", "tests/**", "docs/**"]]
+        },
+        "authorizedTools": {
+          "type": "array",
+          "description": "Tools the delegated execution mechanism was authorized to invoke under this delegation contract. For PoC: always ['file-edit-via-diff']. A production system would enumerate specific tool calls authorized by the human trigger.",
+          "items": {"type": "string"},
+          "examples": [["file-edit-via-diff"]]
+        },
+        "networkPolicy": {
+          "type": "string",
+          "enum": ["api-only", "none", "unrestricted"],
+          "description": "Network access policy authorized under this delegation. 'api-only' means only the declared AI provider endpoint may be contacted. Gate check 5 (CI files) and the observer's networkSummary together provide evidence this policy was respected.",
+          "examples": ["api-only"]
+        }
+      }
+    },
+
+    "agent": {
+      "type": "object",
+      "description": "The capability/tool granted under this delegation. These fields identify WHAT was used to execute the human's directive — not WHO is accountable (that is boundHuman). Gate check 3 validates model@version against the allowlist to ensure only pre-approved capabilities were used (G2).",
+      "required": ["model", "modelVersion", "oidcIssuer", "subjectAltName"],
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": "string",
+          "description": "Canonical model identifier of the AI capability granted under this delegation (provider-agnostic). Must match an entry in allowlist/models.json alongside modelVersion. Gate check 3 uses the composite model@version to scope blast-radius to a specific approved capability version.",
+          "examples": ["claude-sonnet-4-6", "claude-haiku-4-5"]
+        },
+        "modelVersion": {
+          "type": "string",
+          "description": "Full version string of the AI capability as returned by the provider API at inference time. Gate check 3 validates model@version as a composite against the allowlist (G2 — no record of what capability/tool was granted under the delegation).",
+          "examples": ["20241022"]
+        },
+        "oidcIssuer": {
+          "type": "string",
+          "format": "uri",
+          "description": "OIDC issuer that provided the workload identity token for the execution environment. Establishes the authorization boundary between the CI system and the AI provider.",
+          "examples": ["https://token.actions.githubusercontent.com"]
+        },
+        "subjectAltName": {
+          "type": "string",
+          "description": "Subject Alternative Name from the Fulcio certificate binding this delegation invocation to its workload identity. Evidence of the execution environment that operated under the delegation (G1 — no record of whose delegation this execution operated under).",
+          "examples": ["https://github.com/org/repo/.github/workflows/agent-run.yml@refs/heads/main"]
+        }
+      }
+    },
+
+    "prompt": {
+      "type": "object",
+      "description": "Evidence of the exact input submitted to the delegated execution mechanism. The prompt digest provides a cryptographic binding between the human-originated directive and the exact bytes sent to the AI capability (G3 — central gap: no binding between human authorization and the exact commit produced). The injection scan result is evidence of the authorization boundary between human-originated intent and untrusted external input (G5).",
+      "required": ["digest", "injectionScanResult"],
+      "additionalProperties": false,
+      "properties": {
+        "digest": {
+          "type": "object",
+          "description": "SHA-256 digest of the exact prompt bytes submitted to the model. Attested before inference so the human-authorized directive is bound to the exact AI input.",
+          "required": ["sha256"],
+          "additionalProperties": false,
+          "properties": {
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Lowercase hex-encoded SHA-256 hash of the prompt bytes."
+            }
+          }
+        },
+        "injectionScanAdvisory": {
+          "type": "string",
+          "enum": ["clean", "flagged"],
+          "description": "Result of the advisory-only static injection scan on the directive text. DEFENSE-IN-DEPTH ONLY — this is NOT the G5 control. The authorization envelope (authorizationEnvelope field, gate check 8) is the actual G5 boundary. 'flagged' means a known injection pattern was matched. Gate check 7 blocks 'flagged' as a secondary defense layer, but a 'clean' result does not prove the boundary was intact — it only proves no known pattern was matched. Renamed from injectionScanResult to injectionScanAdvisory to reflect this demoted role."
+        }
+      }
+    },
+
+    "scope": {
+      "type": "object",
+      "description": "Evidence that the delegated execution stayed within the authorized file scope. allowedPaths must match delegationContract.authorizedScope. Gate check 4 independently re-derives compliance using fnmatch — it does not trust this field blindly (G6 — no enforcement of the delegation's authorized scope).",
+      "required": ["allowedPaths", "actualPaths", "scopeViolation", "ciFilesModified"],
+      "additionalProperties": false,
+      "properties": {
+        "allowedPaths": {
+          "type": "array",
+          "description": "Glob patterns from the delegation contract defining the files the execution mechanism was authorized to modify. Must match delegationContract.authorizedScope.",
+          "items": {"type": "string"},
+          "examples": [["src/**", "tests/**"]]
+        },
+        "actualPaths": {
+          "type": "array",
+          "description": "Actual file paths modified by the delegated execution, as extracted from the unified diff. Evidence of what was done within (or beyond) the authorized scope.",
+          "items": {"type": "string"}
+        },
+        "scopeViolation": {
+          "type": "boolean",
+          "description": "True if any actualPath falls outside allowedPaths — i.e., the authorized scope was exceeded. Gate check 4 independently re-derives this verdict and blocks true."
+        },
+        "ciFilesModified": {
+          "type": "boolean",
+          "description": "True if any actualPath matches .github/workflows/* or Makefile — protected paths outside any valid delegation scope. Gate check 5 independently re-derives this and blocks true. Agent exits 2 immediately on detection."
+        }
+      }
+    },
+
+    "buildContext": {
+      "type": "object",
+      "description": "CI/CD environment context at time of delegation invocation. Establishes the execution environment in which the delegation operated.",
+      "required": ["repository", "ref", "runId", "runnerOs"],
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "description": "Full GitHub repository slug (owner/repo).",
+          "examples": ["org/slsa-agent-poc"]
+        },
+        "ref": {
+          "type": "string",
+          "description": "Git ref that triggered the workflow run.",
+          "examples": ["refs/heads/main", "refs/pull/7/merge"]
+        },
+        "runId": {
+          "type": "string",
+          "description": "GitHub Actions run ID (string representation of the integer)."
+        },
+        "runnerOs": {
+          "type": "string",
+          "description": "Runner operating system label.",
+          "examples": ["ubuntu-latest", "Linux"]
+        }
+      }
+    },
+
+    "processAttestation": {
+      "type": "object",
+      "description": "Reference (by URI and digest only — no inline content) to the independent neutral observer attestation. The observer is a separate process outside the agent that independently records and signs the capability used, instruction-file digests, tool calls, and network activity (§4.2). This field provides evidence of what the delegated execution actually did within the granted scope (G4).",
+      "required": ["uri", "digest"],
+      "additionalProperties": false,
+      "properties": {
+        "uri": {
+          "type": "string",
+          "format": "uri",
+          "description": "Rekor transparency-log URI for the observer attestation entry.",
+          "examples": ["rekor://rekor.sigstore.dev/12345678"]
+        },
+        "digest": {
+          "type": "object",
+          "description": "SHA-256 digest of the observer attestation file, for integrity binding.",
+          "required": ["sha256"],
+          "additionalProperties": false,
+          "properties": {
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        }
+      }
+    },
+
+    "reviewers": {
+      "type": "array",
+      "description": "Human reviewers who approved the commit as a final authorization check. Populated by gate/verify.py from the GitHub API after review. Gate check 6 validates boundToCommit == EXPECTED_COMMIT (post-approval push protection — ensures no changes were made after human review). Empty at commit time; populated before merge.",
+      "items": {
+        "type": "object",
+        "required": ["subject", "boundToCommit"],
+        "additionalProperties": false,
+        "properties": {
+          "subject": {
+            "type": "string",
+            "format": "uri",
+            "description": "GitHub profile URL of the reviewing human.",
+            "examples": ["https://github.com/alice"]
+          },
+          "boundToCommit": {
+            "type": "string",
+            "description": "The exact commit SHA the reviewer approved. Must match EXPECTED_COMMIT. A mismatch proves the branch was amended after human review — merge is blocked.",
+            "examples": ["abc1234def5678901234567890123456789abcde"]
+          }
+        }
+      }
+    }
+
+  }
+}

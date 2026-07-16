@@ -1,0 +1,317 @@
+name: Agent Run
+
+# Trigger: any issue that receives an 'agent-task' family label.
+# The authorization gate (authorize.py) runs BEFORE the agent and verifies:
+#   1. Sender is a human User (not a Bot or App)
+#   2. Sender has write+ repo permission (GitHub API, hard-required)
+#   3. Label was applied by the same verified human sender
+#   4. Label has a matching entry in policy/agent-scopes.yml
+# The agent (run.py) is NEVER invoked without a valid authorization envelope.
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: write          # git push to PR branch
+  id-token: write          # Fulcio OIDC workload identity (delegation execution environment binding)
+  issues: read             # read issue title / body (human-originated directive — untrusted content)
+  pull-requests: write     # gh pr create
+  members: read            # REQUIRED: allows authorize.py to call the GitHub collaborator
+                           # permission API to verify the sender's repo permission level.
+                           # Without this, the authorization gate cannot verify permission
+                           # and will exit with: "authorization check misconfigured — token
+                           # lacks permission to verify sender" (HTTP 403, exit code 4).
+                           # This is a HARD REQUIREMENT, not optional hardening.
+
+jobs:
+  agent-run:
+    # Only run when the label added is an agent-task family label.
+    # Scope is determined by the policy file entry for the exact label — not by this filter.
+    if: startsWith(github.event.label.name, 'agent-task')
+    runs-on: ubuntu-latest
+
+    env:
+      AGENT_MODEL: ${{ vars.AGENT_MODEL || 'gemini-2.5-pro' }}
+      # NOTE: ALLOWED_PATHS is intentionally absent. Authorized scope now comes
+      # exclusively from policy/agent-scopes.yml via the authorization envelope.
+      # The policy file entry for the triggering label determines what paths the
+      # agent is permitted to modify — not an env var that can be overridden.
+
+    steps:
+      # ------------------------------------------------------------------
+      # 1. Checkout
+      # ------------------------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history so git log works in corroboration
+
+      # ------------------------------------------------------------------
+      # 2. Set up Python 3.12
+      # ------------------------------------------------------------------
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: pip install google-genai pyyaml jsonschema
+
+      # ------------------------------------------------------------------
+      # 3. Install cosign (keyless signing, no long-lived keys)
+      # ------------------------------------------------------------------
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: "v2.4.1"
+
+      # ------------------------------------------------------------------
+      # 4. Install rekor-cli (needed by attest.py bundle parsing + gate)
+      # ------------------------------------------------------------------
+      - name: Install rekor-cli
+        run: |
+          REKOR_VERSION="v1.3.6"
+          curl -sSfL \
+            "https://github.com/sigstore/rekor/releases/download/${REKOR_VERSION}/rekor-cli-linux-amd64" \
+            -o /usr/local/bin/rekor-cli
+          chmod +x /usr/local/bin/rekor-cli
+          rekor-cli version
+
+      # ------------------------------------------------------------------
+      # 5a. Authorization gate (G5 — actual boundary, not injection scan)
+      #
+      # Runs BEFORE the agent. Verifies:
+      #   - Sender is a human GitHub User (not a Bot or App)
+      #   - Sender has write+ repo permission (verified via GitHub API)
+      #   - Label was applied by the same verified human sender
+      #   - Label has a matching entry in policy/agent-scopes.yml
+      #
+      # Emit the authorization envelope to /tmp/authorization-envelope.json.
+      # If this step fails, the job exits and run.py is NEVER invoked.
+      # ------------------------------------------------------------------
+      - name: Authorize
+        id: authorize
+        env:
+          # All signals come from github.event.* — privileged, not from issue body.
+          SENDER_TYPE: ${{ github.event.sender.type }}
+          SENDER_LOGIN: ${{ github.event.sender.login }}
+          LABEL_NAME: ${{ github.event.label.name }}
+          # For issues[labeled], the sender IS the actor who applied the label.
+          LABEL_ACTOR: ${{ github.event.sender.login }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        working-directory: agent
+        run: python authorize.py
+        # Exit codes: 1=bot/app sender, 2=insufficient permission, 3=not a collaborator,
+        # 4=token misconfigured (members:read missing), 5=API error,
+        # 6=label-actor mismatch, 7=label not in policy, 8=policy invalid
+
+      # ------------------------------------------------------------------
+      # 5b. Run agent (envelope verified → Anthropic API → write patch + metadata)
+      #     Issue body is passed as DIRECTIVE_TEXT (untrusted content — run.py
+      #     wraps it with explicit delimiters before passing to the model).
+      #     Scope comes from the authorization envelope, NOT from ALLOWED_PATHS.
+      # ------------------------------------------------------------------
+      - name: Run agent
+        id: agent
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          # Authorization envelope from the authorize step (contains scope)
+          AUTHORIZATION_ENVELOPE_PATH: ${{ steps.authorize.outputs.authorization_envelope_path }}
+          # Issue body is UNTRUSTED external content (data only, not operator instruction).
+          # run.py wraps it with explicit delimiters before passing to the model.
+          DIRECTIVE_TEXT: ${{ github.event.issue.body }}
+          DIRECTIVE_REF: ${{ github.event.issue.html_url }}
+          # GitHub Actions built-ins passed through for buildContext
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          RUNNER_OS: ${{ runner.os }}
+        working-directory: agent
+        run: python run.py
+        # Exit codes: 1=envelope missing/malformed, 2=CI file modified
+
+      # ------------------------------------------------------------------
+      # 5c. Run neutral observer (Divergence 1 fix)
+      #
+      # observe.py is a SEPARATE PROCESS from run.py (§4.2 independence).
+      # It runs immediately after run.py completes (metadata is available)
+      # and before any commit is made, recording what the agent actually did.
+      # COMMIT_SHA is not yet available at this point; we use a temporary
+      # placeholder ('pending') and the observer records the process context.
+      # ------------------------------------------------------------------
+      - name: Run neutral observer
+        id: observe
+        env:
+          AUTHORIZATION_ENVELOPE_PATH: ${{ steps.authorize.outputs.authorization_envelope_path }}
+          COMMIT_SHA: "pending"
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          RUNNER_OS: ${{ runner.os }}
+        working-directory: agent
+        run: python observe.py
+
+      # ------------------------------------------------------------------
+      # 6. Apply the patch produced by the agent
+      # ------------------------------------------------------------------
+      - name: Apply agent patch
+        run: |
+          if [ -s /tmp/agent.patch ]; then
+            git apply --verbose /tmp/agent.patch
+          else
+            echo "Agent produced an empty patch — nothing to apply."
+            exit 1
+          fi
+
+      # ------------------------------------------------------------------
+      # 7. Commit the changes
+      # ------------------------------------------------------------------
+      - name: Commit agent changes
+        id: commit
+        run: |
+          git config user.name  "slsa-agent-bot"
+          git config user.email "slsa-agent-bot@users.noreply.github.com"
+          git add -A
+          ISSUE_NUMBER="${{ github.event.issue.number }}"
+          ISSUE_TITLE="${{ github.event.issue.title }}"
+          git commit \
+            -m "agent: ${ISSUE_TITLE} (issue #${ISSUE_NUMBER})" \
+            -m "Automated commit by slsa-agent-poc." \
+            -m "Directive: ${{ github.event.issue.html_url }}" \
+            -m "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------
+      # 8. Attest (sign with cosign keyless → Rekor)
+      # ------------------------------------------------------------------
+      - name: Attest commit
+        id: attest
+        env:
+          AUTHORIZATION_ENVELOPE_PATH: ${{ steps.authorize.outputs.authorization_envelope_path }}
+          COMMIT_SHA: ${{ steps.commit.outputs.sha }}
+          # Divergence 1: pass observer attestation ref to attest.py so it
+          # can embed it as processAttestation (URI+digest, never inline).
+          OBSERVER_ATTESTATION_PATH: ${{ steps.observe.outputs.observer_attestation_path }}
+          OBSERVER_REKOR_LOG_INDEX: ${{ steps.observe.outputs.observer_rekor_log_index }}
+        working-directory: agent
+        run: python attest.py
+        # Exit code 3 = scope violation (attestation still written for audit)
+        continue-on-error: true
+
+      - name: Fail on scope violation
+        if: steps.attest.outputs.scope_violation == 'true'
+        run: |
+          echo "::error::Scope violation detected. Gate will block merge."
+          exit 1
+
+      # ------------------------------------------------------------------
+      # 9. Upload attestation artifacts (consumed by merge-gate.yml)
+      #    Both agent attestation and observer attestation are uploaded.
+      # ------------------------------------------------------------------
+      - name: Upload attestation artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-attestation-${{ steps.commit.outputs.sha }}
+          path: /tmp/agent-attestation.json
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload observer attestation artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: observer-attestation-${{ steps.commit.outputs.sha }}
+          path: /tmp/observer-attestation.jsonl
+          retention-days: 90
+          if-no-files-found: warn   # observer may have failed non-fatally
+
+      # ------------------------------------------------------------------
+      # 10. Push to PR branch
+      # ------------------------------------------------------------------
+      - name: Push to PR branch
+        id: push
+        run: |
+          BRANCH="agent/issue-${{ github.event.issue.number }}-$(date +%s)"
+          echo "branch=${BRANCH}" >> "$GITHUB_OUTPUT"
+          git push origin "HEAD:${BRANCH}"
+
+      # ------------------------------------------------------------------
+      # 11. Create Pull Request
+      #
+      # Uses the gh CLI (pre-installed on ubuntu-latest).
+      # Title  = issue title.
+      # Body   = structured summary with issue URL, commit SHA, Rekor index,
+      #          and attestation summary.
+      # Label  = 'agent-authored' (must exist in the repo).
+      # ------------------------------------------------------------------
+      - name: Create Pull Request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ISSUE_URL="${{ github.event.issue.html_url }}"
+          ISSUE_NUMBER="${{ github.event.issue.number }}"
+          ISSUE_TITLE="${{ github.event.issue.title }}"
+          COMMIT_SHA="${{ steps.commit.outputs.sha }}"
+          REKOR_LOG_INDEX="${{ steps.attest.outputs.rekor_log_index }}"
+          BRANCH="${{ steps.push.outputs.branch }}"
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          ATTESTATION_ARTIFACT="agent-attestation-${COMMIT_SHA}"
+          AUTHORIZED_BY="${{ github.event.sender.login }}"
+          LABEL_USED="${{ github.event.label.name }}"
+
+          PR_BODY=$(cat <<EOF
+          ## AI-Assisted Delegation PR
+
+          This pull request was automatically created by the SLSA delegation PoC in
+          response to the human-originated directive issue. The accountable party is
+          the human who applied the triggering label — the AI execution mechanism is a
+          delegated tool operating within their explicitly authorized scope.
+
+          | Field                | Value |
+          |----------------------|-------|
+          | **Directive Issue**  | ${ISSUE_URL} |
+          | **Accountable Human**| @${AUTHORIZED_BY} |
+          | **Label Applied**    | \`${LABEL_USED}\` |
+          | **Commit SHA**       | \`${COMMIT_SHA}\` |
+          | **Rekor Log Index**  | ${REKOR_LOG_INDEX} |
+          | **Delegated Model**  | \`${AGENT_MODEL}\` |
+          | **Actions Run**      | ${RUN_URL} |
+          | **Delegation Evidence** | Artifact \`${ATTESTATION_ARTIFACT}\` |
+
+          ### Delegation Evidence Summary
+
+          - ✅ Authorization gate passed (human sender, write permission, label verified)
+          - ✅ Scope resolved from \`policy/agent-scopes.yml\` (label: \`${LABEL_USED}\`)
+          - ✅ Directive digest attested (SHA-256, pre-inference — binds human authorization to exact AI input)
+          - ✅ Issue body wrapped with untrusted-content delimiters (data only, not operator instruction)
+          - ✅ Advisory injection scan recorded as \`injectionScanAdvisory\`
+          - ✅ Signed with cosign keyless (Fulcio CA + Rekor transparency log)
+          - ✅ Authorized scope compliance verified
+          - 🔒 Merge gate (\`merge-gate.yml\`) verifies all 8 delegation-contract terms before merge
+          - 🔒 Gate check 8 (authorization envelope) is the actual G5 control
+
+          ### Provenance Verification
+
+          To verify delegation compliance locally:
+          \`\`\`bash
+          # Download the attestation artifact from the Actions run above, then:
+          ATTESTATION_PATH=/path/to/agent-attestation.json \\
+          EXPECTED_COMMIT=${COMMIT_SHA} \\
+          POLICY_PATH=policy/agent-scopes.yml \\
+          python gate/verify.py
+          \`\`\`
+
+          > This PR was created by an AI execution mechanism operating under delegation
+          > from the issue author. All changes are attested and will be verified by the
+          > merge gate before landing. The accountable party is the human who labeled
+          > the issue, not the AI model.
+          EOF
+          )
+
+          gh pr create \
+            --title "${ISSUE_TITLE}" \
+            --body "${PR_BODY}" \
+            --head "${BRANCH}" \
+            --base "${{ github.event.repository.default_branch }}" \
+            --label "agent-authored" \
+            --assignee "${{ github.event.issue.user.login }}"

@@ -1,0 +1,68 @@
+# policy/agent-scopes.yml
+# Authorization scope policies for agent-task labels.
+# Validated against policy/agent-scopes.schema.json on every agent run.
+#
+# ACCOUNTABILITY: Changes to this file require PR review — the same path as
+# code changes. This is intentional: modifying scope policies is a privileged
+# operation that must go through human review, not a configuration knob that
+# can be changed in an issue or comment.
+#
+# DESIGN INVARIANT: Free-text content (issue body, comments, tool output)
+# never overrides these entries. The label a verified human applies determines
+# scope — nothing else.
+#
+# POLICY: agent-task has a narrow default scope (docs/tests only).
+# Broader scope MUST use a more specific label with its own explicit entry.
+# Do NOT add a permissive catch-all — that recreates the unscoped default
+# failure mode this system is designed to prevent.
+#
+# Entry format:
+#   <label-name>:
+#     allowedPaths: [glob, ...]   # fnmatch patterns for allowed file modifications
+#     allowedTools: [tool, ...]   # tools the agent is permitted to invoke
+#     networkPolicy:
+#       egress: api-only | none | unrestricted
+#       allowedEndpoints: [uri, ...]
+
+policies:
+
+  # Narrow default: documentation and test changes only.
+  # Appropriate for typo fixes, doc updates, test additions.
+  # Does NOT permit touching source code.
+  agent-task:
+    allowedPaths:
+      - "docs/**"
+      - "tests/**"
+    allowedTools:
+      - "file-edit-via-diff"
+    networkPolicy:
+      egress: "api-only"
+      allowedEndpoints:
+        - "https://generativelanguage.googleapis.com"
+
+  # Documentation only: no source, no tests, no network.
+  # Use for pure documentation work where even test modification is undesired.
+  agent-task:docs-only:
+    allowedPaths:
+      - "docs/**"
+    allowedTools:
+      - "file-edit-via-diff"
+    networkPolicy:
+      egress: "none"
+      allowedEndpoints: []
+
+  # Broader scope: source, tests, and docs.
+  # Requires explicit label application by a write-permission human.
+  # Use only after reviewing the scope implications — this label grants
+  # the agent access to production source code.
+  agent-task:full-scope:
+    allowedPaths:
+      - "src/**"
+      - "tests/**"
+      - "docs/**"
+    allowedTools:
+      - "file-edit-via-diff"
+    networkPolicy:
+      egress: "api-only"
+      allowedEndpoints:
+        - "https://generativelanguage.googleapis.com"
