@@ -154,6 +154,9 @@ jobs:
       # ------------------------------------------------------------------
       # 6. Apply the patch produced by the agent
       # ------------------------------------------------------------------
+      - name: Debug patch content
+        run: cat -A /tmp/agent.patch
+
       - name: Apply agent patch
         run: |
           if [ -s /tmp/agent.patch ]; then
